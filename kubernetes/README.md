@@ -3,6 +3,7 @@
 ## Table of Contents
 
 - [Prerequisites](#prerequisites)
+- [Upgrading to the Secret-based job credentials](#upgrading-to-the-secret-based-job-credentials)
 - [Monitoring and Metrics](#monitoring-and-metrics)
   - [Basic Health Monitoring](#basic-health-monitoring)
   - [Prometheus Integration](#prometheus-integration)
@@ -60,6 +61,65 @@ Optionally you can set an `agentImagePullPolicy` to a
 [Kubernetes supported value][k8s-pull-policy], which defaults to `Always`.
 
 [k8s-pull-policy]: https://kubernetes.io/docs/concepts/containers/images/#image-pull-policy
+
+Other optional settings:
+
+- `agentJobCredentialsMode` sets `PULUMI_AGENT_JOB_CREDENTIALS_MODE` on the
+  agent: `secret` (the default here) or `prefer-secret`. See
+  [Upgrading to the Secret-based job credentials](#upgrading-to-the-secret-based-job-credentials).
+
+## Upgrading to the Secret-based job credentials
+
+Current agent releases hand each job its credentials in a Kubernetes Secret
+that only the job's Pod mounts and that Kubernetes deletes with the Pod.
+Earlier releases put the job definition in a ConfigMap and the tokens in the
+Pod's command. The agent needs one more rule in its Role:
+
+```yaml
+- apiGroups: [""]
+  resources: ["secrets"]
+  verbs: ["create"]
+```
+
+Grant only `create`: every other Secret verb, `delete` included, can return
+Secret contents.
+
+`PULUMI_AGENT_JOB_CREDENTIALS_MODE` on the agent decides what happens without
+the rule:
+
+- `secret` (set by this program): the job fails in Setup.
+- `prefer-secret` (the default when unset): the agent puts the job's
+  credentials in a ConfigMap instead and logs a warning, with a link to this
+  section, on every job.
+
+A job whose image needs registry credentials needs the rule in either mode.
+
+To upgrade:
+
+- With this program, update your copy and run `pulumi up`. It adds the rule,
+  sets `secret` and updates the agent Deployment after the Role.
+- With rendered or hand-maintained manifests, apply the Role first, then set
+  `PULUMI_AGENT_JOB_CREDENTIALS_MODE=secret` and the new image on the agent
+  Deployment. With manifests rendered by this program, apply the Role with:
+
+  ```bash
+  grep -lE '^kind: (Role|RoleBinding)$' ./rendered-manifests/1-manifest/*.yaml | xargs -n1 kubectl apply -f
+  ```
+
+Then run a deployment. Its log shows `Credentials Secret created`.
+
+Each job Pod copies the runner from the agent's own image, by digest. If the
+agent cannot read that digest, for example when its image was loaded onto the
+node by hand, it uses `PULUMI_AGENT_IMAGE` and says so in the Setup log; set
+that to the new release too.
+
+A [pod template](#pod-spec-configuration) must not set the `pulumi-workflow`
+container's `command` or `args`: the agent sets them itself and fails the job
+in Setup, naming the field, if the template does. An admission policy that
+restricts Secrets must let the agent's service account create them in its
+namespace and let job Pods mount them as `secret` volumes. A job's Secrets are
+`pulumi-workflow-<suffix>-credentials` and, for an image that needs registry
+credentials, `pulumi-workflow-<suffix>-registry`.
 
 ## Monitoring and Metrics
 
@@ -235,7 +295,10 @@ The manifests will be generated in subdirectories:
 ### Applying Rendered Manifests
 
 Due to Kubernetes resource ordering, apply the manifests in two steps to ensure
-the namespace exists before namespaced resources are created:
+the namespace exists before namespaced resources are created. To upgrade an
+existing install to Secret-based job credentials, follow
+[Upgrading to the Secret-based job credentials](#upgrading-to-the-secret-based-job-credentials)
+instead:
 
 ```bash
 # Step 1: Apply the CRD's if they exist
